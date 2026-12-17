@@ -31,6 +31,7 @@ from .radio import Radio
 from .content import ContentGuard
 from .seeds import Seeds, artist_matches
 from .similar import Similar
+from .station import Station
 from .taste import Evidence
 from . import taste
 from .history import History
@@ -475,6 +476,7 @@ async def lifespan(app):
 quality = ContentGuard(sys.modules[__name__])
 seeds = Seeds(sys.modules[__name__])
 similar = Similar(sys.modules[__name__])
+station = Station(sys.modules[__name__])
 radio = Radio(sys.modules[__name__])
 history = History(sys.modules[__name__])
 mixes = Mixes(sys.modules[__name__])
@@ -573,6 +575,23 @@ def favorite(tid: str, body: Favorite):
 @app.get("/music/api/recommendations")
 def recommend(seed: str = Query(default="", max_length=80)):
     return {"tracks": recommendations(seed=seed)}
+
+
+class StationRequest(BaseModel):
+    seed: str = Field(min_length=1, max_length=30)
+    queue: list[str] = Field(default_factory=list, max_length=5000)
+    since: float = Field(default=0, ge=0, allow_inf_nan=False)
+    limit: int = Field(default=25, ge=1, le=50)
+    start: bool = False
+
+
+@app.post("/music/api/station")
+def station_next(body: StationRequest):
+    """Next songs of the radio that starts from `seed`; `queue` holds what is already queued."""
+    try:
+        return {"tracks": station.build(body.seed, body.queue, body.since, body.limit, body.start)}
+    except KeyError:
+        raise HTTPException(404, "这首歌已不在音乐库")
 
 
 @app.get("/music/api/discover")

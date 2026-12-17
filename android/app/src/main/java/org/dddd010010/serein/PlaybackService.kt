@@ -21,6 +21,8 @@ class PlaybackService : MediaSessionService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var telemetry:PlaybackTelemetry?=null
     private var flushJob:Job?=null
+    private var stationJob:Job?=null
+    private var stationRetryAt=0L
     private val languageChanged:()->Unit={updateNotificationLanguage()}
     override fun onConfigurationChanged(config:android.content.res.Configuration) {
         super.onConfigurationChanged(config);AppLocale.changed()
@@ -80,6 +82,7 @@ class PlaybackService : MediaSessionService() {
                 }
                 sample(player)
                 persist(player)
+                continueQueue(player)
             }
             override fun onPositionDiscontinuity(oldPosition:Player.PositionInfo,newPosition:Player.PositionInfo,reason:Int) {
                 telemetry?.sample(android.os.SystemClock.elapsedRealtime(),player.isPlaying,oldPosition.positionMs)
@@ -88,12 +91,12 @@ class PlaybackService : MediaSessionService() {
             }
             override fun onIsPlayingChanged(isPlaying:Boolean) { sample(player);if(!isPlaying)checkpoint(force=true) }
             override fun onPlaybackStateChanged(playbackState:Int) {
-                if(playbackState==Player.STATE_ENDED){sample(player);checkpoint("completed",true)}
+                if(playbackState==Player.STATE_ENDED){sample(player);checkpoint("completed",true);continueQueue(player)}
             }
             override fun onPlayerError(error:PlaybackException) { sample(player);checkpoint("error",true) }
-            override fun onRepeatModeChanged(repeatMode: Int) { Library.setting("repeat", repeatMode, true) }
-            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) { Library.setting("shuffle", if(shuffleModeEnabled) 1 else 0, true) }
-            override fun onTimelineChanged(timeline: Timeline, reason: Int) { persist(player) }
+            override fun onRepeatModeChanged(repeatMode: Int) { Library.setting("repeat", repeatMode, true);continueQueue(player) }
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) { Library.setting("shuffle", if(shuffleModeEnabled) 1 else 0, true);continueQueue(player) }
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) { persist(player);continueQueue(player) }
         })
         scope.launch {
             var tick = 0
@@ -105,6 +108,43 @@ class PlaybackService : MediaSessionService() {
                 if(sleep>0 && System.currentTimeMillis()>=sleep) { player.pause(); Library.save("sleep",JSONObject()) }
                 if(++tick % 5 == 0) persist(player)
             }
+        }
+    }
+    /** Keeps a queue from running dry: near its end, the radio's next songs (or, offline, downloaded
+     *  recommendations) are appended. Repeat modes and explicit endings of a shuffled queue are left alone. */
+    private fun continueQueue(player:Player) {
+        if(!Autoplay.enabled || player.repeatMode!=Player.REPEAT_MODE_OFF || player.mediaItemCount==0) return
+        val ahead=if(player.shuffleModeEnabled) (if(player.hasNextMediaItem()) Int.MAX_VALUE else 0)
+            else player.mediaItemCount-1-player.currentMediaItemIndex
+        if(ahead>2 || stationJob?.isActive==true || android.os.SystemClock.elapsedRealtime()<stationRetryAt) return
+        var state=Autoplay.state()
+        if(state.token.isBlank()){Autoplay.list();state=Autoplay.state()}
+        val queue=(0 until player.mediaItemCount).map{player.getMediaItemAt(it).mediaId}
+        val seed=state.seed.ifBlank{queue.last()}
+        stationJob=scope.launch {
+            val online=Library.online
+            val songs=withContext(Dispatchers.IO) {
+                val station=if(online) runCatching{Library.flush();Library.station(seed,queue,state.since,state.fresh)}.getOrNull() else null
+                station ?: run {
+                    val known=Library.songs.associateBy{it.id}
+                    val ranked=(Library.recIds.mapNotNull{known[it]}+Library.songs.filter{it.id in Library.favorites}
+                        +Library.songs.sortedByDescending{Library.plays(it)})
+                        .filter{it.id !in Library.disliked && it.id !in Library.contentExcluded && (online || Library.available(it))}
+                    Autoplay.offline(ranked,queue.mapNotNull{known[it]},{it.id},{it.artist})
+                }
+            }
+            val latest=Autoplay.state()
+            // The owner replaced the queue while songs were on their way.
+            if(latest.token!=state.token)return@launch
+            val present=(0 until player.mediaItemCount).map{player.getMediaItemAt(it).mediaId}.toSet()
+            val add=songs.filter{it.id !in present}.distinctBy{it.id}
+            if(add.isEmpty()){stationRetryAt=android.os.SystemClock.elapsedRealtime()+120_000;return@launch}
+            stationRetryAt=0L
+            val ended=player.playbackState==Player.STATE_ENDED
+            val first=player.mediaItemCount
+            player.addMediaItems(add.map{item(it)})
+            Autoplay.save(latest.copy(seed=seed,fresh=false,added=latest.added+add.map{it.id}))
+            if(ended && player.playWhenReady)player.seekTo(first,0)
         }
     }
     private fun persist(player: Player) {

@@ -324,4 +324,11 @@
     <string name="history_pill_skipped">跳過</string>
     <string name="history_pill_interrupted">中斷</string>
     <string name="history_pill_partial">已聽</string>
+    <string name="radio_start">開始電台</string>
+    <string name="radio_start_hint">先播這首，接著播放與它相似的歌</string>
+    <string name="radio_started">已開始電台</string>
+    <string name="radio_from">「%1$s」電台</string>
+    <string name="autoplay_title">自動播放</string>
+    <string name="autoplay_hint">佇列播完後，接上與最後一首相似的歌；跳過的歌會讓之後的選曲避開類似的</string>
+    <string name="autoplay_coming">接下來會自動播放相似的歌</string>
 </resources>

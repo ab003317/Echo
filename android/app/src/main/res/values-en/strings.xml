@@ -324,4 +324,11 @@
     <string name="history_pill_skipped">Skipped</string>
     <string name="history_pill_interrupted">Interrupted</string>
     <string name="history_pill_partial">Heard</string>
+    <string name="radio_start">Start radio</string>
+    <string name="radio_start_hint">Play this song, then songs like it</string>
+    <string name="radio_started">Radio started</string>
+    <string name="radio_from">Radio from “%1$s”</string>
+    <string name="autoplay_title">Autoplay</string>
+    <string name="autoplay_hint">When the queue ends, songs like the last one follow; songs you skip steer later picks away from similar ones</string>
+    <string name="autoplay_coming">Similar songs will play next</string>
 </resources>

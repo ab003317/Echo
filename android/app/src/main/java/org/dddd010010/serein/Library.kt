@@ -363,6 +363,14 @@ object Library {
         save("recommendations", JSONArray(ordered))
         runCatching{acceptMixFeed(api("mixes",client=client))}
     }
+    /** The next songs of the radio from `seed`; songs the phone has not seen yet join the catalogue first. */
+    fun station(seed:String,queue:List<String>,since:Double,start:Boolean,client:OkHttpClient=http):List<Song> {
+        val body=JSONObject().put("seed",seed).put("queue",JSONArray(queue.takeLast(2000))).put("since",since).put("start",start)
+        val tracks=api("station","POST",body,client).getJSONArray("tracks").objects()
+        val known=songs.map{it.id}.toSet()
+        acceptReadyTracks(JSONArray(tracks.filter{it.getString("id") !in known}))
+        return tracks.map{Song.from(it)}
+    }
     internal val serverLock=ReentrantReadWriteLock()
     private val syncLock = Any()
     fun flush(client: OkHttpClient = http) = synchronized(syncLock) {

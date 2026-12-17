@@ -121,7 +121,7 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(discovery.libraryChanged){if(discovery.libraryChanged>0)refresh()}
     LaunchedEffect(discovery.playWhenReady,songs.size,controller) {
         val song=songs.find{it.id==discovery.playWhenReady}
-        if(song!=null && controller!=null){controller!!.setMediaItem(PlaybackService.item(song));controller!!.prepare();controller!!.play();discovery.playWhenReady=""}
+        if(song!=null && controller!=null){Autoplay.list();controller!!.setMediaItem(PlaybackService.item(song));controller!!.prepare();controller!!.play();discovery.playWhenReady=""}
     }
     fun play(list:List<Song>,index:Int=0) {
         val c=controller ?: return message(tr(R.string.ui_player_is_getting_ready))
@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
         val playable=if(Library.online)list else list.filter{Library.available(it)}
         val at=playable.indexOfFirst{it.id==target.id}
         if(at<0)return message(tr(R.string.ui_this_song_is_not_downloaded_connect_to_play_it))
+        Autoplay.list()
         c.setMediaItems(playable.map{PlaybackService.item(it)},at,0);c.prepare();c.play()
         if(Build.VERSION.SDK_INT>=33 && !Library.obj("permission").optBoolean("asked")) {
             Library.save("permission",org.json.JSONObject().put("asked",true),notify=false)

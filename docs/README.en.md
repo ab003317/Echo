@@ -13,11 +13,13 @@ the phone downloads music for offline listening according to the selected settin
 ## Features
 
 - Background and lock-screen playback, queue, shuffle, repeat and listening history.
+- Start a radio from any song; when a queue ends, autoplay continues with similar
+  songs and steers away from songs like the ones just skipped.
 - Automatic Wi-Fi downloads from recent, frequent, favorite and recommended music,
   with a storage budget, manual retention and deletion.
 - A prepared discovery pool: played tracks stay, frequently played tracks become
-  permanent, part of the unheard pool rotates daily, and repeatedly skipped
-  tracks leave.
+  permanent, part of the unheard pool rotates daily, repeatedly skipped
+  tracks leave, and an artist holds at most two unheard tracks at a time.
 - Daily artist, series, style and random mixes. Saved mixes are retained.
   Style mixes require actual audio evidence.
 - YouTube and Apple Music regional charts, Echo listening rankings, and releases

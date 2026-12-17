@@ -89,7 +89,7 @@ private fun upNext(c:MediaController?):UpNext?{
             Text(tr(R.string.ui_queue,count).trim(),fontSize=12.sp,fontWeight=FontWeight.Bold,color=Secondary)
             Icon(Icons.Rounded.ChevronRight,null,Modifier.size(16.dp),tint=Secondary)
         }
-        if(next==null)Text(tr(R.string.ui_end_of_queue),fontSize=13.sp,color=Secondary,modifier=Modifier.padding(top=8.dp))
+        if(next==null)Text(if(Autoplay.enabled)tr(R.string.autoplay_coming) else tr(R.string.ui_end_of_queue),fontSize=13.sp,color=Secondary,modifier=Modifier.padding(top=8.dp))
         else Row(Modifier.padding(top=10.dp),verticalAlignment=Alignment.CenterVertically){
             Artwork(next.song,Modifier.size(42.dp))
             Column(Modifier.weight(1f).padding(horizontal=12.dp)){
@@ -125,6 +125,12 @@ private fun upNext(c:MediaController?):UpNext?{
                 Spacer(Modifier.width(48.dp))
                 Column(Modifier.weight(1f),horizontalAlignment=Alignment.CenterHorizontally){
                     Text(tr(R.string.ui_now_playing),fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=TextBright.copy(alpha=.72f))
+                    // Where the song came from: a radio, or autoplay after the owner's own list.
+                    val source=remember(revision,events,song.id){val st=Autoplay.state();when{
+                        st.radio && (song.id==st.seed || song.id in st.added)->Library.knownSong(st.seed)?.let{tr(R.string.radio_from,it.title)}
+                        song.id in st.added->tr(R.string.autoplay_title)
+                        else->null}}
+                    if(source!=null && !sleeping)Text(source,fontSize=11.sp,color=Secondary,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(top=1.dp))
                     if(sleeping)Text(tr(R.string.ui_stop_in_min,((deadline-now+59999)/60000)).trim(),fontSize=11.sp,color=Secondary,modifier=Modifier.padding(top=1.dp))
                 }
                 IconButton(onClick={timer=true}){Icon(if(sleeping)Icons.Rounded.Bedtime else Icons.Outlined.Bedtime,tr(R.string.ui_sleep_timer).trim(),Modifier.size(22.dp))}
@@ -218,9 +224,10 @@ private fun upNext(c:MediaController?):UpNext?{
                     {c?.repeatMode=when(ui.repeat){Player.REPEAT_MODE_OFF->Player.REPEAT_MODE_ALL;Player.REPEAT_MODE_ALL->Player.REPEAT_MODE_ONE;else->Player.REPEAT_MODE_OFF}},
                     icon=if(ui.repeat==Player.REPEAT_MODE_ONE)Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,selected=ui.repeat!=Player.REPEAT_MODE_OFF,height=34.dp)
             }
-            LazyColumn(state=state,modifier=Modifier.fillMaxWidth().weight(1f,false),contentPadding=PaddingValues(top=4.dp,bottom=28.dp)){
-                if(rows.isEmpty())item{EmptyState(tr(R.string.ui_your_queue_is_empty),tr(R.string.ui_choose_a_song_to_start_listening))}
-                itemsIndexed(rows,key={_,entry->entry.key}){index,entry->
+            val autoplayed=remember(live,Library.revision){Autoplay.state().added}
+            // Songs autoplay added sit under their own heading, which also holds the switch.
+            val split=rows.indexOfFirst{it.item.mediaId in autoplayed}.let{if(it<0)rows.size else it}
+            val queueRow:@Composable LazyItemScope.(Int,QueueItem)->Unit={index,entry->
                     val item=entry.item
                     val song=songs[item.mediaId]
                     var options by remember(entry.key){mutableStateOf(false)}
@@ -260,18 +267,49 @@ private fun upNext(c:MediaController?):UpNext?{
                             },onDragEnd={finish(true)},onDragCancel={finish(false)},onDrag={change,amount->change.consume();dragTop+=amount.y;reorder()})
                         },contentAlignment=Alignment.Center){Icon(Icons.Rounded.DragHandle,null,Modifier.size(22.dp),tint=if(isDragged)TextBright else TextBright.copy(alpha=.45f))}
                     }
-                }
+            }
+            LazyColumn(state=state,modifier=Modifier.fillMaxWidth().weight(1f,false),contentPadding=PaddingValues(top=4.dp,bottom=28.dp)){
+                if(rows.isEmpty())item{EmptyState(tr(R.string.ui_your_queue_is_empty),tr(R.string.ui_choose_a_song_to_start_listening))}
+                itemsIndexed(rows.subList(0,split),key={_,entry->entry.key}){index,entry->queueRow(index,entry)}
+                if(rows.isNotEmpty())item(key="autoplay"){AutoplayHeading()}
+                itemsIndexed(rows.subList(split,rows.size),key={_,entry->entry.key}){index,entry->queueRow(split+index,entry)}
             }
         }
     }
 }
 private data class QueueItem(val key:String,val item:androidx.media3.common.MediaItem)
 
+@Composable private fun AutoplayHeading(){
+    Row(Modifier.fillMaxWidth().padding(start=20.dp,end=18.dp,top=14.dp,bottom=6.dp),verticalAlignment=Alignment.CenterVertically){
+        Icon(Icons.Rounded.AllInclusive,null,Modifier.size(20.dp),tint=TextBright.copy(alpha=.7f))
+        Column(Modifier.weight(1f).padding(horizontal=12.dp)){
+            Text(tr(R.string.autoplay_title),fontSize=15.sp,fontWeight=FontWeight.Bold)
+            Text(tr(R.string.autoplay_hint),fontSize=12.sp,color=Secondary,lineHeight=16.sp,modifier=Modifier.padding(top=1.dp))
+        }
+        EchoSwitch(Autoplay.enabled,{Autoplay.enabled=it})
+    }
+}
+
 @Composable private fun RowScope.QuickTile(icon:ImageVector,label:String,click:()->Unit){
     Column(Modifier.weight(1f).height(84.dp).clip(RoundedCornerShape(16.dp)).background(Glass).clickable(onClick=click).padding(horizontal=6.dp),
         horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
         Icon(icon,null,Modifier.size(23.dp),tint=TextBright)
         Text(label,fontSize=12.sp,fontWeight=FontWeight.Bold,maxLines=2,textAlign=TextAlign.Center,lineHeight=15.sp,modifier=Modifier.padding(top=7.dp))
+    }
+}
+
+/** A radio from `song`: if it is playing it keeps playing and the rest of the queue gives way,
+ *  otherwise it starts now. The playback service then fills the queue with the station. */
+fun startRadio(c:MediaController,song:Song) {
+    Autoplay.radio(song)
+    val index=c.currentMediaItemIndex
+    if(c.currentMediaItem?.mediaId==song.id && index>=0) {
+        if(index+1<c.mediaItemCount)c.removeMediaItems(index+1,c.mediaItemCount)
+        if(index>0)c.removeMediaItems(0,index)
+        if(c.playbackState==Player.STATE_ENDED || c.playbackState==Player.STATE_IDLE)c.prepare()
+        c.play()
+    } else {
+        c.setMediaItem(PlaybackService.item(song));c.prepare();c.play()
     }
 }
 
@@ -298,6 +336,12 @@ private data class QueueItem(val key:String,val item:androidx.media3.common.Medi
                 QuickTile(Icons.Rounded.QueueMusic,tr(R.string.ui_add_to_queue)){if(c!=null){c.addMediaItem(PlaybackService.item(song));if(c.mediaItemCount==1)c.prepare();done(tr(R.string.ui_added_to_queue))}else message(tr(R.string.ui_player_is_getting_ready))}
             }
             GlassCard(Modifier.padding(horizontal=16.dp,vertical=12.dp)){
+                CardRow(tr(R.string.radio_start),Icons.Rounded.Radio,tr(R.string.radio_start_hint),click={
+                    if(c==null)message(tr(R.string.ui_player_is_getting_ready))
+                    else if(!Library.online && !Library.available(song))message(tr(R.string.ui_this_song_is_not_downloaded_connect_to_play_it))
+                    else{startRadio(c,song);done(tr(R.string.radio_started))}
+                })
+                CardDivider(51.dp)
                 CardRow(tr(R.string.ui_add_to_playlist),Icons.Rounded.PlaylistAdd,click={route="playlists"}){Chevron()}
                 if(song.pool.isNotBlank()){CardDivider(51.dp);CardRow(if(reporting)tr(R.string.ui_excluding) else tr(R.string.ui_not_complete_music),Icons.Rounded.Flag,tr(R.string.ui_teaser_preview_or_non_music_content),click={if(!reporting)scope.launch{
                     reporting=true

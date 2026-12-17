@@ -14,6 +14,7 @@ flowchart TD
     S[Songs of the imported list] --> I
     S --> R[YouTube Music song radios]
     L[Favorite and replayed songs] --> R
+    P[Song a radio starts from] --> R
     R --> N[Similar-song ranking]
     N --> I
     E[Listening statistics and imported preferences] --> F[Search phrases]
@@ -42,7 +43,8 @@ Without a search query, discovery lists only downloaded, indexed songs. Search
 results may require an import before playback.
 
 Source: [scanning, search, import and streaming](../server/app.py),
-[discovery pool](../server/radio.py), [similar songs](../server/similar.py).
+[discovery pool](../server/radio.py), [similar songs](../server/similar.py),
+[selection model](../server/taste.py), [radio](../server/station.py).
 
 ## Selecting background candidates
 
@@ -51,10 +53,20 @@ do not count toward this target. It allows up to eight pending jobs and three
 concurrent downloads. When under target it attempts a refill about every 45
 seconds; source failures delay retries.
 
-Pool slots are shared by source: **list songs 25%, similar songs 55%, searches
-20%**. Each refill gives a slot to the source furthest below its share. When the
-list or similar songs run short, the other song source takes the slot first;
-only then does it go to searches.
+Pool slots are shared by source: **list songs 20%, similar songs 70%, searches
+10%**. Searches by artist name mostly return that artist again, or uploads that
+fail the complete-music check, so they take a small share. Each refill gives a
+slot to the source furthest below its share. When the list or similar songs run
+short, the other song source takes the slot first; only then does it go to
+searches.
+
+**Artist quota**: an artist holds at most two unheard automatic songs at a time
+(pool discovery tracks and queued downloads together; three for list songs).
+When an artist's songs were skipped early at least three times in 60 days, and
+those skips are over 60% of the artist's plays, no new songs are downloaded for
+that artist. Collaboration credits are split, and two spellings of one name in
+a credit (such as "ヰ世界情緒 -Isekaijoucho-" or "Kenshi Yonezu  米津玄師") are both
+recognized, so "Mili / KIHOW" and "Binary Haze, Mili" both count as Mili.
 
 ### List songs
 
@@ -65,23 +77,34 @@ is not retried.
 
 ### Similar songs
 
-1. Seeds: every list song (weight 1), plus songs favorited or played at least
-   twice in Echo (weight `1 + 3 × favorite + ln(1 + qualifying plays) + 0.25 ×
-   min(high-completion plays, 4)`). A single play is not treated as preference.
-2. A local file without a video ID is looked up as a YouTube Music song by title
+1. Seeds: every list song has weight `ln(1.6)`. Songs heard in Echo are weighed
+   by per-song evidence: a completion or 80% of the song counts 1, another
+   qualifying play 0.6, a skip after half the song 0.5; a favorite adds 2.5.
+   Evidence fades with a 21-day half-life, and the weight is
+   `ln(1 + evidence − 1.5 × recent early skips)`; a song whose early skips
+   cancel all of its positive evidence is not a seed.
+2. Negative seeds: with a 120-day half-life, songs skipped early more often than
+   heard through, by at least 1 (favorites excepted), mark through their radios
+   what to avoid. Automatic songs that left the library keep this evidence.
+3. A local file without a video ID is looked up as a YouTube Music song by title
    and artist. A result needs the same title and either a matching credit or a
    length within 8 seconds (YouTube Music often writes artist names in another
    script); otherwise the file is recorded as unmatched.
-3. For each seed, the first 50 songs of its YouTube Music song radio are read
-   and refreshed every 7 days; the background loop makes at most 8 requests per
-   15 seconds.
-4. A radio is ignored when its seed is not among its first three songs or when
+4. For each seed, the first 50 songs of its YouTube Music song radio are read
+   and refreshed every 7 days, or every 30 days once the seed's weight has faded
+   below 0.3. The background loop makes at most 8 requests per 15 seconds.
+5. A radio is ignored when its seed is not among its first three songs or when
    more than half of it is promotion slots. A song present in over 40% of the
    fetched radios counts as a promotion slot.
-5. Each candidate scores `Σ seed weight / (1 + position in that radio / 5)`:
-   songs recommended by more liked songs' radios, and earlier, score higher.
-   After removing songs already in the library or the list, candidates are drawn
-   from the top 150 with probability weighted by score.
+6. Each candidate's similarity is
+   `Σ seed weight ÷ √(seeds by the same artist) ÷ (1 + position in that radio / 5)`,
+   multiplied by 0.35 when the candidate is by the seed's own artist. Fifteen
+   YOASOBI seeds weigh about as much as four, and the YOASOBI songs in their
+   radios count about a third, so one artist cannot fill the candidates.
+   Negative seeds give an avoid score the same way.
+7. After removing songs already in the library or the list, candidates with a
+   positive `similarity − avoid` are drawn from the top 150 with probability
+   weighted by that value, then pass the artist quota.
 
 ### Searches
 
@@ -99,6 +122,7 @@ Search slots keep the original process:
    and official-audio markers.
 5. Exclude video IDs already present in import jobs. Artist-specific searches
    also check release credits/channel identity to reject wrong-artist matches.
+6. Search results also pass the artist quota.
 
 Search phrases retrieve candidates. They do not establish musical genre or
 guarantee that results contain complete music.
@@ -131,32 +155,87 @@ Source: [content checks](../server/content.py).
 
 ## Ranking downloaded songs
 
-For You uses a weighted score; AI does not arrange every track individually.
+For You splits the library into songs **already heard** and songs **not yet
+heard**, scores each group on its own and interleaves them (For You 70% heard,
+Fresh 25% heard). AI does not arrange the tracks. Evidence is Echo's playback,
+counted as for the seeds above and fading with a 21-day (recent) and a 120-day
+(lasting) half-life, so a burst of one artist does not decide every later list.
 
-| Component | Score contribution |
+Similarity and avoid: the scores of the previous section, matched to library
+songs by video ID or by title and credit, then scaled to
+`min(1, √(score ÷ the 20th highest score))`.
+
+| Heard songs | Score contribution |
 | --- | --- |
-| Artist affinity | Sum `ln(1 + plays) + 3 × favorite` across that artist's tracks, multiplied by 0.5 |
-| Unfamiliarity | Add `3 / (1 + track plays)` |
-| Random exploration | Add a random value from 0 up to 1.5 |
-| Recent playback | Subtract 4 if played within six hours |
-| Discovery pool | Add 2 for an `explore` track; Fresh adds 4 instead |
-| Similar songs | Add `4 × √(the track's similarity score ÷ the highest score)`, matched by video ID or by title and credit |
-| List songs | Add 2.5 when the track itself is an entry of the imported list |
-| Track early skips | Subtract `min(4, 1.5 × intentional early skips of this track)`; disliked tracks are excluded |
-| AI artist preference | Add `2 × AI artist weight` |
-| Recent early skips | Subtract `min(3, ln(1 + intentional early skips for this artist in 14 days))` |
-| Imported preferences | Add `1.5 × album-balanced artist weight` |
+| Affection | `0.7 × recent + 0.3 × lasting`, each `ln(1 + evidence + 2.5 × favorite)` relative to the library's highest, 0–1 |
+| Similar songs | Add `0.6 × similarity` |
+| Close to skipped songs | Subtract `0.4 × avoid` |
+| Soured | When recent early skips outnumber recent plays, subtract `1.2 × the difference` (at most 1); skipping a favorite now and then costs nothing |
+| Just heard | Subtract 0.5 if played within the hour |
+| Random | Add 0 to 0.1 |
 
-Artist names are compared without channel suffixes such as Official, Channel or
-Topic, and collaboration credits are split; "Reol Official" counts as Reol.
+| Songs not yet heard | Score contribution |
+| --- | --- |
+| Similar songs | Add similarity |
+| Close to skipped songs | Subtract `0.9 × avoid` |
+| Skipped early | Subtract `0.6 × min(1, recent early skips)` |
+| List songs | Add 0.45 |
+| Own music | Add 0.15 when the song is not from the discovery pool |
+| Random | Add 0 to 0.3 |
 
-After sorting, an initial pass admits at most two tracks per artist before
-filling the remaining positions. Pull-to-refresh changes the random seed and the
-phone keeps a few entries from the preceding list. Further scrolling excludes
-already displayed tracks and waits for newly imported content when exhausted.
+Within the first 10 positions an artist appears at most once, within 24 at most
+twice and within 40 at most three times, and never twice within three songs.
+Only when every remaining song breaks a cap are the caps relaxed; the spacing
+stays. A song held more than once (two uploads, two folders, two spellings of
+its artist) appears once: the same full title with a shared credit, or the same
+base title within 10% of the length, counts as the same song.
+
+Disliked tracks are excluded. AI artist weights and imported preferences now
+only steer background searches; they do not affect ranking.
+
+Pull-to-refresh changes the random seed and the phone keeps a few entries from
+the preceding list. Further scrolling excludes already displayed tracks and
+waits for newly imported content when exhausted.
 
 The former Slow Down/Energy modes did not apply audio-based mood filtering to
 ready-to-play songs. They have been replaced by charts and releases.
+
+## Radio and autoplay
+
+"Start radio" in a song's menu plays that song, then songs like it. Whenever any
+queue is down to its last two songs, autoplay asks the server for 25 more,
+starting from the queue's last song. It can be turned off in the queue and does
+not run while a repeat mode is on.
+
+How the server picks a radio's songs ([`station.py`](../server/station.py)):
+
+1. **Closeness to the start**: the starting song's YouTube Music radio (read
+   live when not cached or older than 7 days); the cached radios of the songs in
+   that radio, together worth one weight; and library songs whose own radio
+   contains the starting song, weighted
+   `0.8 ÷ (1 + the start's position in that radio / 5)`. Songs by the starting
+   song's artist count 0.35.
+2. **This session**: since the queue started (at most three hours back), songs
+   heard through are positive seeds worth 0.8 together, and songs skipped early
+   are negative seeds. One skip counts half; two or more count in full.
+3. **Score**: `closeness + personal pull − 0.5 × avoid − 1.0 × session avoid −
+   soured/skip penalties − 0.8 × heard this session − 0.3 × unrelated to the
+   start + 0 to 0.1 random`. Closeness is the square root relative to the
+   closest song; personal pull is `0.3 × affection` for heard songs and
+   `0.2 × similarity` for others; penalties are as in the previous section.
+4. **Order**: 60% heard, 40% not yet heard; within the first 5 songs an artist
+   appears at most once, within 12 twice and within 25 three times, and never
+   twice within four songs, counting the starting song. Songs already queued,
+   and other copies of them, do not return.
+5. **New songs**: starting a radio queues up to three songs from the starting
+   song's radio that the library lacks: one per artist, never by the starting
+   song's artist, none closer to skipped songs than to liked ones, within the
+   artist quota, the storage budget and a limit of 15 a day. Once downloaded,
+   later batches of the radio can include them.
+
+When the phone is offline or cannot reach the server, autoplay continues with
+downloaded recommended, favorite and frequently played songs, never one artist
+twice within four songs.
 
 ## Listening history and daily AI
 
