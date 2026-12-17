@@ -27,10 +27,12 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from .ai import AIConfig
 from pydantic import BaseModel, Field
-from .radio import Radio, EARLY_SKIP
+from .radio import Radio
 from .content import ContentGuard
 from .seeds import Seeds, artist_matches
-from .similar import Similar, artist_keys
+from .similar import Similar
+from .taste import Evidence
+from . import taste
 from .history import History
 from .mixes import Mixes
 from .traits import AudioTraits
@@ -158,77 +160,24 @@ def library():
 
 
 def recommendations(limit=40, seed="", mode="taste"):
+    """Familiar favourites and new songs close to current taste, at most a few per artist per screen.
+
+    Evidence is per song and fades over weeks, so a burst of one artist does not decide every later
+    list; see taste.py.
+    """
     excluded = quality.excluded()
     songs = [s for s in library() if s['id'] not in excluded and s.get('pool') not in ('retiring', 'retired')]
-    # Credits are compared without channel suffixes, so "Reol Official" still counts as Reol.
-    credits = {s['id']: artist_keys(s['artist']) for s in songs}
-
-    def keyed(items):
-        table = {}
-        for item in items:
-            for key in artist_keys(item['artist']):
-                if abs(item['weight']) > abs(table.get(key, 0)):
-                    table[key] = item['weight']
-        return table
-
-    def strongest(table, keys):
-        present = [table[k] for k in keys if k in table]
-        return max(present, key=abs) if present else 0
-
-    affinity: dict[str, float] = {}
-    for s in songs:
-        for key in credits[s['id']]:
-            affinity[key] = affinity.get(key, 0) + math.log1p(s["plays"]) + 3 * s["favorite"]
-    profile = radio.profile()
-    ai_weights = keyed(profile.get('artists', []))
-    seed_weights = keyed(seeds.affinities())
-    skips: dict[str, int] = {}
     with db() as c:
         disliked = radio.disliked(c)
-        song_skips = {r[0]: r[1] for r in c.execute(
-            "SELECT track,COUNT(*) FROM playback_sessions WHERE " + EARLY_SKIP + " GROUP BY track")}
-        for artist, count in c.execute('''SELECT t.artist,COUNT(*) FROM playback_sessions p
-            JOIN tracks t ON t.id=p.track WHERE p.outcome='skipped' AND p.seconds<30 AND
-            (p.duration<=0 OR p.seconds<p.duration*.25) AND p.at>? AND NOT EXISTS
-            (SELECT 1 FROM content_checks q JOIN pool_entries pe ON pe.video=q.video
-             WHERE pe.track=p.track AND q.status IN ('rejected','review')) GROUP BY t.artist''', (time.time()-14*86400,)):
-            for key in artist_keys(artist):
-                skips[key] = skips.get(key, 0) + count
+        evidence = Evidence(c, time.time())
     # Songs the owner keeps skipping leave recommendations entirely; a single skip only lowers one song.
     songs = [s for s in songs if s['id'] not in disliked]
     try:
-        closeness, listed = similar.similarity(songs), similar.listed(songs)
+        (near, avoid), listed = similar.similarity(songs), similar.listed(songs)
     except Exception:
-        closeness, listed = {}, set()
+        near, avoid, listed = {}, {}, set()
     rng = random.Random(seed or time.strftime("%Y-%m-%d"))
-    for s in songs:
-        keys = credits[s['id']]
-        novelty = 1 / (1 + s["plays"])
-        recent_penalty = 4 if time.time() - s["lastPlayed"] < 6 * 3600 else 0
-        fresh = 2 if s.get('pool') == 'explore' else 0
-        if mode == 'new': fresh *= 2
-        near = closeness.get(s['id'], 0)
-        s["score"] = strongest(affinity, keys) * .5 + novelty * 3 + rng.random() * 1.5 - recent_penalty + fresh
-        s['score'] += strongest(ai_weights, keys) * 2 - min(3, math.log1p(strongest(skips, keys)))
-        # Owner-confirmed broad direction is weaker than explicit favorites and repeat plays.
-        s['score'] += strongest(seed_weights, keys) * 1.5
-        # Song-level evidence: neighbours of liked songs, and the owner's own list entries.
-        s['score'] += 4 * near + (2.5 if s['id'] in listed else 0) - min(4, 1.5 * song_skips.get(s['id'], 0))
-        s["reason"] = ("来自你的口味清单" if s['id'] in listed else "与你喜欢的歌相似" if near >= .3 else
-                       "来自你常听的歌手" if strongest(affinity, keys) > 0 else "探索音乐库")
-    songs.sort(key=lambda s: s["score"], reverse=True)
-    # Interleave artists so one heavily played artist cannot fill the first page.
-    selected, selected_ids, counts = [], set(), {}
-    for cap in (2, 10000):
-        for s in songs:
-            if s['id'] in selected_ids or counts.get(s["artist"], 0) >= cap:
-                continue
-            selected.append(s)
-            selected_ids.add(s['id'])
-            counts[s["artist"]] = counts.get(s["artist"], 0) + 1
-            if len(selected) >= limit:
-                return selected
-    return selected
+    return taste.rank(songs, evidence, near, avoid, listed, rng, mode, limit)
 
 
 def video_id(value: str) -> str:

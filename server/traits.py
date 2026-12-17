@@ -137,8 +137,12 @@ class AudioTraits:
                 if done<12:
                     self.analyze(self.candidates(min(3,12-done)))
             except Exception as error:
-                retry_at=max(self.a.mixes.get('audioRetryAt',0),time.time()+300)
-                with self.a.db() as c:
-                    self.a.mixes.put(c,'audioRetryAt',retry_at)
-                    self.a.mixes.put(c,'audioLastError',{'kind':type(error).__name__,'at':time.time()})
+                # Recording the failure can fail too (e.g. a full disk); the loop must survive both.
+                try:
+                    retry_at=max(self.a.mixes.get('audioRetryAt',0),time.time()+300)
+                    with self.a.db() as c:
+                        self.a.mixes.put(c,'audioRetryAt',retry_at)
+                        self.a.mixes.put(c,'audioLastError',{'kind':type(error).__name__,'at':time.time()})
+                except Exception:
+                    pass
             if stop.wait(300):break

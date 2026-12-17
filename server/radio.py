@@ -1,6 +1,8 @@
 """Prepared music, durable listening evidence and conservative daily rotation."""
 from __future__ import annotations
+import contextlib
 import json
+import logging
 import math
 import os
 import random
@@ -23,7 +25,8 @@ DEFAULTS = {'enabled': os.getenv('POOL_ENABLED', 'true').lower() == 'true', 'tar
             'budgetBytes': 2 * 1073741824, 'aiEnabled': True}
 EARLY_SKIP = "outcome='skipped' AND seconds<30 AND (duration<=0 OR seconds<duration*.25)"
 # Share of unheard pool songs per source: the owner's list, radios of liked songs, and searches.
-SOURCE_SHARES = {'list': .25, 'radio': .55, 'search': .2}
+# Searches by artist name mostly return that artist again, or uploads that fail the content check.
+SOURCE_SHARES = {'list': .2, 'radio': .7, 'search': .1}
 
 
 class Radio:
@@ -33,6 +36,7 @@ class Radio:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.next_fill = 0
+        self.heartbeat = 0.
 
     def initialize(self):
         with self.a.db() as c:
@@ -168,7 +172,7 @@ class Radio:
             saved_profile, evidence = json.loads(report['profile']), json.loads(report['evidence'])
             if saved_profile.get('policyVersion') == POLICY_VERSION:
                 detail = build_report(evidence, saved_profile)
-        return {'config': self.config(), 'counts': counts, 'pending': pending, 'bytes': self.used(),
+        return {'config': self.config(), 'counts': counts, 'pending': pending, 'bytes': self.used(), 'heartbeat': self.heartbeat,
                 'sources': dict(self.source_counts()), 'similar': self.a.similar.summary(),
                 'status': self.get('status', '正在准备新歌'), 'lastRotation': self.get('rotation', ''),
                 'analysis': {'day': self.get('analysisDay', ''), 'at': self.get('analysisAt', 0),
@@ -309,7 +313,10 @@ class Radio:
         if missing <= 0:
             self.put('status', '新歌池已准备好' if not pending else '正在准备新歌')
             return
-        if self.used() + (pending + 1) * 12_000_000 > config['budgetBytes'] or shutil.disk_usage(self.a.ROOT).free < 1073741824:
+        if shutil.disk_usage(self.a.ROOT).free < 1073741824:
+            self.put('status', '伺服器磁碟空间不足，暂停准备新歌')
+            return
+        if self.used() + (pending + 1) * 12_000_000 > config['budgetBytes']:
             self.put('status', '已达到新歌池容量，保留歌曲不自动删除')
             return
         if pending >= 8:
@@ -403,6 +410,8 @@ class Radio:
                 rng.shuffle(rows)
                 rows.sort(key=lambda s: (str(s.get('artist','')).endswith(' - Topic'),
                     bool(re.search(r'official audio|original song|\bMV\b', s.get('title',''), re.I))), reverse=True)
+                # An artist-name query returns that artist eighteen times; the pool takes a couple at most.
+                rows = self.a.similar.admit(rows)
                 share = math.ceil((allowance - queued) / (len(queries) - index))
                 queued += self.queue_candidates(rows, share)
                 if queued >= allowance:
@@ -467,10 +476,15 @@ class Radio:
             self.lock.release()
 
     def loop(self, stop):
+        # Nothing may end this thread: a full disk once broke the error report itself and stopped
+        # rotation and downloads until a restart.
         while not stop.is_set():
+            self.heartbeat = time.time()
             try:
                 self.tick()
             except Exception:
-                self.put('status', '新歌准备稍后重试')
+                logging.exception('Pool maintenance failed')
+                with contextlib.suppress(Exception):
+                    self.put('status', '新歌准备稍后重试')
             self.wake.wait(15)
             self.wake.clear()

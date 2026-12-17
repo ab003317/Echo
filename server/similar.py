@@ -15,14 +15,19 @@ import unicodedata
 from collections import Counter
 
 REFRESH_SECONDS = 7 * 86400
+QUIET_REFRESH_SECONDS = 30 * 86400   # seeds whose evidence has mostly faded
 RETRY_SECONDS = 86400
 BATCH = 8
 DECAY = 5
 GENERIC_SHARE = .4
+AVOID = 1.0                 # weight of closeness to skipped songs when choosing downloads
+POOL_ARTIST_LIMIT = 2       # unheard automatic songs one artist may hold at a time
+SKIPPED_ARTIST = (3, .6)    # an artist with this many early skips at this share gets no new downloads
 # YouTube Music appends unrelated promotions after the requested 50 radio songs.
 RADIO_LENGTH = 50
 TRUSTED_TYPES = {'MUSIC_VIDEO_TYPE_ATV', 'MUSIC_VIDEO_TYPE_OMV'}
-CREDIT_SPLIT = re.compile(r'\s*/\s*|\s*,\s*|\s*、\s*|\s*&\s*|\s*×\s*|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+and\s+|\s+-\s+|[()（）\[\]【】|]', re.I)
+# "ヰ世界情緒 -Isekaijoucho-" and "Kenshi Yonezu  米津玄師" carry two spellings of one name.
+CREDIT_SPLIT = re.compile(r'\s*/\s*|\s*,\s*|\s*、\s*|\s*&\s*|\s*×\s*|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+and\s+|\s+-\s*|\s{2,}|[()（）\[\]【】|]', re.I)
 CHANNEL_WORDS = re.compile(r'\b(?:official|youtube|channel|vevo|topic)\b|公式|オフィシャル', re.I)
 
 
@@ -61,31 +66,6 @@ def healthy(seed, tracks):
     return seed in [t.get('id') for t in tracks[:3]]
 
 
-def neighbours(radios, weights, known=frozenset(), decay=DECAY, generic_share=GENERIC_SHARE):
-    """Rank songs by how many weighted seed radios contain them, earlier positions counting more."""
-    lists = {seed: tracks[:RADIO_LENGTH] for seed, tracks in radios.items()}
-    # Promotion slots fill unplayable seeds' radios and recur across many others; they say nothing
-    # about similarity. Every fetched radio, usable or not, helps reveal them.
-    spread = Counter(v for tracks in lists.values() for v in {t.get('id') for t in tracks})
-    generic = {v for v, n in spread.items() if len(lists) >= 10 and n > generic_share * len(lists)}
-    usable = {seed: tracks for seed, tracks in lists.items() if weights.get(seed, 0) > 0 and healthy(seed, tracks)
-              and sum(t.get('id') in generic for t in tracks) <= len(tracks) / 2}
-    scores, support, info = Counter(), Counter(), {}
-    for seed, tracks in usable.items():
-        seen = set()
-        for position, track in enumerate(tracks):
-            video = track.get('id')
-            if not video or video == seed or video in generic or video in seen:
-                continue
-            seen.add(video)
-            if known and song_keys(track.get('title'), track.get('artists'), video) & known:
-                continue
-            scores[video] += weights[seed] / (1 + position / decay)
-            support[video] += 1
-            info[video] = track
-    return [{**info[v], 'score': round(score, 4), 'support': support[v]} for v, score in scores.most_common()]
-
-
 class Similar:
     def __init__(self, app):
         self.a = app
@@ -113,32 +93,46 @@ class Similar:
             SELECT track,video FROM pool_entries WHERE track!=''""").fetchall()
         return {r[0]: r[1] for r in rows}
 
-    def seeds(self):
-        """The owner's list counts once per song; songs enjoyed in Echo count more."""
-        weights = {row['video']: 1.0 for row in self.a.seeds.rows()}
-        lookups = []
+    def seeds(self, now=None):
+        """Positive and negative seed weights by video, and local songs that still need a video lookup.
+
+        Any song heard through recently is a seed, weighted by decayed plays; songs skipped more than
+        heard are negative seeds. The owner's list counts as a mild prior for its songs.
+        """
+        from .taste import Evidence, LISTED
+        now = now or time.time()
+        rows = self.a.seeds.rows()
+        listed = set()
+        for row in rows:
+            listed |= song_keys(row['title'], row['artists'], row['video'])
+        positive = {row['video']: round(math.log1p(LISTED), 3) for row in rows}
+        negative, lookups = {}, []
         excluded = self.a.quality.excluded()
         with self.a.db() as c:
-            excluded |= self.a.radio.disliked(c)
+            evidence = Evidence(c, now)
             videos = self.videos(c)
             looked = {r[0] for r in c.execute('SELECT track FROM similar_lookups')}
-            rows = c.execute('''SELECT t.id,t.title,t.artist,t.duration,COALESCE(f.liked,0) liked,
-                (SELECT COUNT(*) FROM listens l WHERE l.track=t.id) plays,
-                (SELECT COUNT(*) FROM playback_sessions p WHERE p.track=t.id AND p.outcome='completed'
-                    AND p.duration>0 AND p.seconds>=p.duration*.8) completed
-                FROM tracks t LEFT JOIN favorites f ON f.track=t.id''').fetchall()
-        for row in rows:
-            # One play is curiosity; a favorite or a repeat is preference.
-            if row['id'] in excluded or not (row['liked'] or row['plays'] >= 2):
+            tracks = {r['id']: dict(r) for r in c.execute('SELECT id,title,artist,duration FROM tracks')}
+        # Retired automatic songs are gone from tracks, yet their skips still say what to avoid.
+        for track in set(tracks) | evidence.tracks():
+            if track in excluded:
                 continue
-            strength = 1 + 3 * row['liked'] + math.log1p(row['plays']) + .25 * min(row['completed'], 4)
-            video = videos.get(row['id'])
+            row = tracks.get(track)
+            video = videos.get(track, '')
+            in_list = bool(row and song_keys(row['title'], row['artist'], video) & listed)
+            like, avoid = evidence.seed(track, in_list), evidence.avoid(track)
+            if not (like or avoid):
+                continue
             if video:
-                weights[video] = max(weights.get(video, 0), strength)
-            elif row['id'] not in looked:
-                lookups.append((strength, dict(row)))
+                if like:
+                    positive[video] = max(positive.get(video, 0), like)
+                if avoid:
+                    positive.pop(video, None)
+                    negative[video] = max(negative.get(video, 0), avoid)
+            elif row and track not in looked:
+                lookups.append((like + avoid, row))
         lookups.sort(key=lambda item: -item[0])
-        return weights, [row for _, row in lookups]
+        return positive, negative, [row for _, row in lookups]
 
     def resolve(self, client, row):
         """Find the YouTube Music song for a local file; ambiguous matches are recorded as unknown."""
@@ -170,11 +164,19 @@ class Similar:
             return 0
         try:
             now = now or time.time()
-            weights, lookups = self.seeds()
+            positive, negative, lookups = self.seeds(now)
+            weights = {**positive, **negative}
             with self.a.db() as c:
                 fetched = {r['video']: (r['fetched'], r['status']) for r in c.execute('SELECT video,fetched,status FROM similar_radios')}
-            due = [v for v in sorted(weights, key=lambda v: -weights[v]) if v not in fetched or
-                   now - fetched[v][0] > (REFRESH_SECONDS if fetched[v][1] == 'ok' else RETRY_SECONDS)]
+
+            def stale(video):
+                if video not in fetched:
+                    return True
+                at, status = fetched[video]
+                if status != 'ok':
+                    return now - at > RETRY_SECONDS
+                return now - at > (REFRESH_SECONDS if weights[video] >= .3 else QUIET_REFRESH_SECONDS)
+            due = [v for v in sorted(weights, key=lambda v: -weights[v]) if stale(v)]
             work = [('lookup', row) for row in lookups] + [('radio', v) for v in due]
             if not work:
                 self.status = 'ready'
@@ -206,16 +208,18 @@ class Similar:
             self.lock.release()
 
     def table(self):
-        """Neighbour ranking over every cached radio; reused until a seed or radio changes."""
-        weights, _ = self.seeds()
+        """Taste and avoid scores of every radio neighbour; reused until a seed or radio changes."""
+        from .taste import closeness
+        positive, negative, _ = self.seeds()
         with self.a.db() as c:
-            fetched = c.execute("SELECT video,fetched FROM similar_radios WHERE status!='error' ORDER BY video").fetchall()
-            stamp = (tuple(sorted(weights.items())), tuple((r['video'], r['fetched']) for r in fetched))
+            fetched = c.execute("SELECT video,fetched FROM similar_radios WHERE status='ok' ORDER BY video").fetchall()
+            stamp = (tuple(sorted(positive.items())), tuple(sorted(negative.items())),
+                     tuple((r['video'], r['fetched']) for r in fetched))
             if self.cached[0] == stamp:
                 return self.cached[1]
             radios = {r['video']: json.loads(r['tracks']) for r in
-                      c.execute("SELECT video,tracks FROM similar_radios WHERE status!='error'")}
-        ranked = neighbours(radios, weights)
+                      c.execute("SELECT video,tracks FROM similar_radios WHERE status='ok'")}
+        ranked = closeness(radios, positive, negative)
         self.cached = (stamp, ranked)
         return ranked
 
@@ -226,24 +230,25 @@ class Similar:
         return keys
 
     def similarity(self, songs):
-        """0..1 closeness of library songs to the seeds, matched by video or by title and credit."""
+        """(near, avoid): 0..1 closeness of library songs to liked and to skipped songs."""
+        from .taste import scale
         ranked = self.table()
         if not ranked:
-            return {}
-        top = ranked[0]['score']
+            return {}, {}
         by_key = {}
         for item in ranked:
             for key in song_keys(item.get('title'), item.get('artists'), item['id']):
-                by_key[key] = max(by_key.get(key, 0), item['score'])
+                old = by_key.get(key, (0, 0))
+                by_key[key] = (max(old[0], item['score']), max(old[1], item['avoid']))
         with self.a.db() as c:
             videos = self.videos(c)
-        result = {}
+        near, avoid = {}, {}
         for song in songs:
-            keys = song_keys(song['title'], song['artist'], videos.get(song['id'], ''))
-            score = max((by_key.get(k, 0) for k in keys), default=0)
-            if score:
-                result[song['id']] = math.sqrt(score / top)
-        return result
+            found = [by_key[k] for k in song_keys(song['title'], song['artist'], videos.get(song['id'], '')) if k in by_key]
+            if found:
+                near[song['id']] = max(f[0] for f in found)
+                avoid[song['id']] = max(f[1] for f in found)
+        return scale(near), scale(avoid)
 
     def listed(self, songs):
         """Library songs that are entries of the owner's list."""
@@ -257,6 +262,42 @@ class Similar:
             videos = self.videos(c)
         return {s['id'] for s in songs if song_keys(s['title'], s['artist'], videos.get(s['id'], '')) & wanted}
 
+    def quota(self):
+        """Artists that should get no more automatic songs for now, by credit key.
+
+        An artist is full while it holds POOL_ARTIST_LIMIT unheard automatic songs, and closed while
+        the owner keeps skipping its songs early.
+        """
+        from .taste import session_value
+        busy, plays, skips = Counter(), Counter(), Counter()
+        with self.a.db() as c:
+            for row in c.execute("""SELECT t.artist FROM pool_entries p JOIN tracks t ON t.id=p.track
+                    WHERE p.state='explore' UNION ALL
+                    SELECT json_extract(p.metadata,'$.artist') FROM pool_entries p JOIN jobs j ON j.video=p.video
+                    WHERE p.state='pending' AND j.status IN ('queued','downloading')"""):
+                busy.update(artist_keys(row[0] or ''))
+            for row in c.execute("""SELECT t.artist,p.seconds,p.duration,p.outcome FROM playback_sessions p
+                    JOIN tracks t ON t.id=p.track WHERE p.at>?""", (time.time() - 60 * 86400,)):
+                like, dislike = session_value(row['seconds'], row['duration'], row['outcome'])
+                for key in artist_keys(row['artist']):
+                    plays[key] += like > 0
+                    skips[key] += dislike >= 1
+        count, share = SKIPPED_ARTIST
+        closed = {k for k, n in skips.items() if n >= count and n > share * (n + plays[k])}
+        return busy, closed
+
+    def admit(self, candidates, limit=POOL_ARTIST_LIMIT):
+        """Keep candidates in order while no artist exceeds its quota."""
+        busy, closed = self.quota()
+        taken, result = Counter(), []
+        for song in candidates:
+            keys = artist_keys(song.get('artists') or song.get('artist') or '')
+            if keys & closed or any(busy[k] + taken[k] >= limit for k in keys):
+                continue
+            taken.update(keys)
+            result.append(song)
+        return result
+
     def list_candidates(self, rng=None):
         """List songs not yet in the library; songs whose radio proved playable go first."""
         rng = rng or random.Random()
@@ -266,21 +307,23 @@ class Similar:
         rows = [r for r in self.a.seeds.rows() if not song_keys(r['title'], r['artists']) & known]
         rng.shuffle(rows)
         rows.sort(key=lambda r: {'ok': 0, 'unavailable': 2, 'error': 2}.get(status.get(r['video']), 1))
-        return [{'id': r['video'], 'title': r['title'], 'artist': r['artists'][0], 'source': 'list',
-                 'album': r['album']} for r in rows]
+        return self.admit([{'id': r['video'], 'title': r['title'], 'artist': r['artists'][0], 'artists': r['artists'],
+                            'source': 'list', 'album': r['album']} for r in rows], limit=POOL_ARTIST_LIMIT + 1)
 
     def radio_candidates(self, rng=None, depth=150):
-        """Best neighbours not already owned; sampled by score so refills do not repeat one order."""
+        """Best neighbours not already owned, net of closeness to skipped songs, one artist at a time."""
         rng = rng or random.Random()
         known = self.library_keys()
         for row in self.a.seeds.rows():
             known |= song_keys(row['title'], row['artists'], row['video'])
-        ranked = [t for t in self.table() if not song_keys(t.get('title'), t.get('artists'), t['id']) & known][:depth]
-        # Weighted order without replacement (Efraimidis–Spirakis): higher scores tend to come first.
-        ranked.sort(key=lambda t: rng.random() ** (1 / t['score']), reverse=True)
-        return [{'id': t['id'], 'title': t.get('title', ''), 'artist': ', '.join(t.get('artists') or []),
-                 'source': 'radio', 'videoType': t.get('videoType', ''), 'similarity': t['score'],
-                 'support': t['support']} for t in ranked]
+        ranked = [dict(t, value=t['score'] - AVOID * t['avoid']) for t in self.table()
+                  if not song_keys(t.get('title'), t.get('artists'), t['id']) & known]
+        ranked = sorted((t for t in ranked if t['value'] > 0), key=lambda t: -t['value'])[:depth]
+        # Weighted order without replacement (Efraimidis–Spirakis): higher values tend to come first.
+        ranked.sort(key=lambda t: rng.random() ** (1 / t['value']), reverse=True)
+        return self.admit([{'id': t['id'], 'title': t.get('title', ''), 'artist': ', '.join(t.get('artists') or []),
+                            'artists': t.get('artists') or [], 'source': 'radio', 'videoType': t.get('videoType', ''),
+                            'similarity': round(t['value'], 4), 'support': t['support']} for t in ranked])
 
     def summary(self):
         with self.a.db() as c:

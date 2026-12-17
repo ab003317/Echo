@@ -1,7 +1,8 @@
 import json
 import time
 from server.test_app import api
-from server.similar import neighbours, artist_keys, song_keys, healthy
+from server.similar import artist_keys, song_keys, healthy
+from server.taste import closeness
 from server.content import evaluate, evaluate_trusted
 
 
@@ -19,25 +20,26 @@ def test_artist_keys_ignore_channel_suffixes_and_split_credits():
     assert {'soundholic', 'nanatakahashi'} <= artist_keys('SOUND HOLIC, Nana Takahashi')
     assert 'mili' in artist_keys(['Mili', 'Joyia'])
     assert song_keys('虚星獣 - Ethereal Beast', ['sasakure.UK']) & song_keys('虚星獣', 'sasakure.UK')
+    # Two spellings in one credit match either spelling alone.
+    assert 'isekaijoucho' in artist_keys('ヰ世界情緒 -Isekaijoucho-') and 'ヰ世界情緒' in artist_keys('ヰ世界情緒 -Isekaijoucho-')
+    assert {'kenshiyonezu', '米津玄師'} <= artist_keys('Kenshi Yonezu  米津玄師')
 
 
-def test_neighbours_weight_support_position_and_skip_known():
+def test_closeness_weight_support_and_position():
     radios = {'seed0000001': radio('seed0000001', 'shared00001', 'late0000001'),
               'seed0000002': radio('seed0000002', 'shared00001', 'other000001'),
               'seed0000003': [track('generic0001')] + radio('seed0000003', 'shared00001')[1:]}
-    ranked = neighbours(radios, {'seed0000001': 1, 'seed0000002': 3, 'seed0000003': 1})
+    ranked = closeness(radios, {'seed0000001': 1, 'seed0000002': 3, 'seed0000003': 1}, {})
     ids = [t['id'] for t in ranked]
     assert ids[0] == 'shared00001' and ranked[0]['support'] == 2
     # The third radio does not start with its seed, so it is a generic feed and ignored.
     assert 'generic0001' not in ids
     assert ids.index('other000001') < ids.index('late0000001')
-    known = song_keys('other000001', ['X'], 'other000001')
-    assert 'other000001' not in [t['id'] for t in neighbours(radios, {'seed0000001': 1, 'seed0000002': 3}, known)]
 
 
 def test_promotions_shared_by_most_radios_are_dropped():
     radios = {f's{i:010d}': radio(f's{i:010d}', 'promo000001', f'n{i:010d}') for i in range(12)}
-    ranked = neighbours(radios, {seed: 1 for seed in radios})
+    ranked = closeness(radios, {seed: 1 for seed in radios}, {})
     assert 'promo000001' not in [t['id'] for t in ranked] and len(ranked) == 12
     assert healthy('s0000000000', radios['s0000000000'])
 
@@ -85,9 +87,8 @@ def test_fill_queues_list_and_radio_songs_with_provenance(api, monkeypatch):
 def test_plan_follows_source_shares():
     from server.radio import Radio
     assert Radio.plan({}, 8, 60) == {'radio': 8}
-    assert Radio.plan({'radio': 33, 'list': 0, 'search': 12}, 8, 60) == {'list': 8}
-    slots = Radio.plan({'radio': 30, 'list': 14, 'search': 8}, 8, 60)
-    assert slots['search'] >= 3 and sum(slots.values()) == 8
+    assert Radio.plan({'radio': 42, 'list': 0, 'search': 0}, 8, 60) == {'list': 7, 'search': 1}
+    assert Radio.plan({'radio': 42, 'list': 12, 'search': 0}, 8, 60)['search'] == 6
 
 
 def test_trusted_list_song_skips_metadata_review(api, monkeypatch):
